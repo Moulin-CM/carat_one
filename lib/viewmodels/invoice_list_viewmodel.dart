@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../models/invoice_model.dart';
 import '../models/app_settings_model.dart';
+import '../models/financial_year.dart';
 import '../services/invoice_storage_service.dart';
 import '../services/settings_service.dart';
 import '../services/auth_service.dart';
@@ -8,7 +9,11 @@ import '../services/import/import_event_bus.dart';
 import 'invoice_form_viewmodel.dart';
 
 class InvoiceListViewModel extends ChangeNotifier {
-  final AuthService _authService = AuthService();
+  // Built on first use rather than at construction: AuthService reaches
+  // for FirebaseAuth.instance in its field initialiser, which would make
+  // this view model impossible to construct without a live Firebase app.
+  // Runtime behaviour is unchanged.
+  late final AuthService _authService = AuthService();
 
   List<InvoiceModel> _invoices = [];
   List<InvoiceModel> _filteredInvoices = [];
@@ -34,13 +39,26 @@ class InvoiceListViewModel extends ChangeNotifier {
     super.dispose();
   }
 
-  List<InvoiceModel> get invoices =>
-      _filteredInvoices.isEmpty &&
-          _searchQuery.isEmpty &&
-          _startDate == null &&
-          _endDate == null
-          ? _invoices
-          : _filteredInvoices;
+  /// Invoices for the year being viewed, after search and date filters.
+  ///
+  /// This used to fall back to every invoice ever recorded whenever the
+  /// filtered list came out empty, which meant a search with no matches
+  /// silently showed the entire history instead of nothing.
+  List<InvoiceModel> get invoices => _filteredInvoices;
+
+  /// Loads state directly, bypassing Firebase, so the year selector and
+  /// the header totals can be exercised in tests.
+  @visibleForTesting
+  void seedForTest({
+    List<InvoiceModel> invoices = const [],
+    AppSettingsModel? settings,
+  }) {
+    _invoices = List.of(invoices);
+    if (settings != null) _settings = settings;
+    _selectedYear = null;
+    _hasLoadedOnce = true;
+    _applyFilters();
+  }
 
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
@@ -50,19 +68,61 @@ class InvoiceListViewModel extends ChangeNotifier {
   DateTime? get endDate => _endDate;
 
   AppSettingsModel get settings => _settings;
-  DateTime? get yearEndDate => _settings.yearEndDate;
-  DateTime? get currentYearStart => _settings.currentYearStart();
-  double get manualOpeningSellCarat => _settings.manualOpeningSellCarat;
-  double get manualOpeningSellAmount => _settings.manualOpeningSellAmount;
+  /// The most recent year-end close — see PurchaseViewModel.yearEndDate.
+  DateTime? get yearEndDate => _settings.yearEndSchedule.lastClose;
 
-  /// Invoices that contribute to financial totals — "For Other" records
-  /// are excluded and only current-FY invoices are included when a year
-  /// end is configured.
+  /// Every close on record, for the Financial Years screen.
+  FinancialYearSchedule get yearEndSchedule => _settings.yearEndSchedule;
+
+  DateTime? get currentYearStart => _settings.currentYearStart();
+  // The Opening cards hold a single global carry-forward figure that
+  // describes the year currently open. Looking back at a closed year must
+  // not stamp today's number onto it, so they read as zero there.
+  double get manualOpeningSellCarat =>
+      isViewingCurrentYear ? _settings.manualOpeningSellCarat : 0.0;
+  double get manualOpeningSellAmount =>
+      isViewingCurrentYear ? _settings.manualOpeningSellAmount : 0.0;
+
+  /// The financial year in progress.
+  FinancialYear get currentYear => _settings.currentFinancialYear();
+
+  /// The year the screen is showing. Defaults to the open year, so the tab
+  /// opens on current trading and matches the Dashboard; the user can
+  /// switch to any earlier year from the year selector.
+  FinancialYear? _selectedYear;
+
+  FinancialYear get selectedYear {
+    final chosen = _selectedYear;
+    // A year can stop existing when a close is undone. Fall back rather
+    // than stranding the screen on a window nothing belongs to any more.
+    if (chosen == null || !availableYears.contains(chosen)) {
+      return currentYear;
+    }
+    return chosen;
+  }
+
+  bool get isViewingCurrentYear => selectedYear == currentYear;
+
+  /// Every year on record, newest first.
+  List<FinancialYear> get availableYears => _settings.yearEndSchedule.all();
+
+  void selectYear(FinancialYear year) {
+    _selectedYear = year;
+    _applyFilters();
+    notifyListeners();
+  }
+
+  /// Invoices that contribute to the header totals — "For Other" records
+  /// are excluded, and the window is bounded at both ends so an invoice
+  /// dated outside the year is never counted in it.
+  ///
+  /// Follows [selectedYear], so the totals above the list always describe
+  /// the same year the list is showing.
   List<InvoiceModel> get _invoicesInCurrentYear {
-    final start = currentYearStart;
-    final base = _invoices.where((inv) => !inv.isForOther);
-    if (start == null) return base.toList();
-    return base.where((inv) => !inv.invoiceDate.isBefore(start)).toList();
+    final year = selectedYear;
+    return _invoices
+        .where((inv) => !inv.isForOther && year.contains(inv.invoiceDate))
+        .toList();
   }
 
   double get openingSellCarat =>
@@ -138,7 +198,11 @@ class InvoiceListViewModel extends ChangeNotifier {
   }
 
   void _applyFilters() {
-    _filteredInvoices = List<InvoiceModel>.from(_invoices);
+    // Year first: the list shows one financial year at a time, and search
+    // or a date range narrows within it.
+    final year = selectedYear;
+    _filteredInvoices =
+        _invoices.where((inv) => year.contains(inv.invoiceDate)).toList();
 
     if (_searchQuery.isNotEmpty) {
       _filteredInvoices = _filteredInvoices.where((invoice) {
@@ -187,10 +251,29 @@ class InvoiceListViewModel extends ChangeNotifier {
     }
   }
 
+  /// Closes the financial year on [date] — the Diwali the user picked.
+  ///
+  /// Mirrors PurchaseViewModel.setYearEndDate: the two tabs offer the same
+  /// control and must record a close the same way. The year up to and
+  /// including [date] is sealed, a fresh one opens the next morning, and
+  /// no record is deleted.
+  ///
+  /// Passing null removes the most recent close, undoing a mis-picked date.
   Future<void> setYearEndDate(DateTime? date) async {
+    final schedule = _settings.yearEndSchedule;
+    if (date == null) {
+      final last = schedule.lastClose;
+      if (last == null) return;
+      await _applySchedule(schedule.withoutClose(last));
+      return;
+    }
+    await _applySchedule(schedule.withClose(date));
+  }
+
+  Future<void> _applySchedule(FinancialYearSchedule schedule) async {
     _settings = _settings.copyWith(
-      yearEndDate: date,
-      clearYearEndDate: date == null,
+      yearEndDates: List.of(schedule.closes),
+      clearYearEndDate: true,
     );
     await SettingsService.saveSettings(_settings);
     notifyListeners();

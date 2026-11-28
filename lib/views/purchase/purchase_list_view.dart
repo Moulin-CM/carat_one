@@ -12,6 +12,7 @@ import '../finance/buy_sell_report_view.dart';
 import 'purchase_form_view.dart';
 import 'purchase_detail_view.dart';
 import '../../constants/app_translations.dart';
+import '../../widgets/year_selector.dart';
 
 
 import 'package:invoice_generator/constants/app_translations.dart';
@@ -334,14 +335,26 @@ class _PurchaseListContentState extends State<_PurchaseListContent> {
 
   Widget _yearEndBadge(BuildContext context, PurchaseViewModel vm) {
     final end = vm.yearEndDate;
+    // Reads as the action when no year has been closed yet, and as the
+    // record of the last close once one has.
     final label = end == null
-        ? 'Set Year End'.tr
+        ? 'Close Year'.tr
         : '${'FY End: '.tr}${DateFormat('dd MMM yyyy'.tr).format(end)}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 6,
         children: [
+          // Which year the list and totals below are showing. Hides itself
+          // until there is more than one year to choose from.
+          YearSelector(
+            selected: vm.selectedYear,
+            available: vm.availableYears,
+            onSelected: vm.selectYear,
+          ),
           InkWell(
             onTap: () => _pickYearEnd(context, vm),
             borderRadius: BorderRadius.circular(20),
@@ -394,18 +407,51 @@ class _PurchaseListContentState extends State<_PurchaseListContent> {
 
   Future<void> _pickYearEnd(
       BuildContext context, PurchaseViewModel vm) async {
-    final initial = vm.yearEndDate ??
-        DateTime(DateTime.now().year, 3, 31); // default 31 March
+    // The books close on Diwali, which falls on a different date each
+    // year, so there is no sensible recurring default to offer — today is
+    // the closest guess, since the year is normally closed on the day.
+    // Anything on or before the previous close would create an
+    // out-of-order year, so the picker starts there.
+    final lastClose = vm.yearEndDate;
     final picked = await showDatePicker(
       context: context,
-      initialDate: initial,
-      firstDate: DateTime(2000),
+      initialDate: DateTime.now(),
+      firstDate: lastClose?.add(const Duration(days: 1)) ?? DateTime(2000),
       lastDate: DateTime(2100),
       helpText: 'Select Financial Year End'.tr,
     );
-    if (picked != null) {
-      await vm.setYearEndDate(picked);
-    }
+    if (picked == null || !context.mounted) return;
+
+    final confirmed = await _confirmYearEnd(context, picked);
+    if (confirmed != true) return;
+
+    await vm.setYearEndDate(picked);
+  }
+
+  /// Closing the books resets every year figure on the Dashboard, so it is
+  /// worth one confirmation — stating plainly that nothing is deleted.
+  Future<bool?> _confirmYearEnd(BuildContext context, DateTime date) {
+    final formatted = DateFormat('dd MMM yyyy'.tr).format(date);
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Close Financial Year?'.tr),
+        content: Text(
+          '${'The year ending'.tr} $formatted ${'will be closed and a new one will start the next day. Totals on the Dashboard start fresh.'.tr}\n\n'
+          '${'Nothing is deleted — every bill, purchase and entry stays, and you can view any year from Financial Years.'.tr}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel'.tr),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Close Year'.tr),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _clearYearEnd(
@@ -413,9 +459,10 @@ class _PurchaseListContentState extends State<_PurchaseListContent> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Clear Year End?'.tr),
+        title: Text('Re-open Last Year?'.tr),
         content: Text(
-            'This removes the financial year filter. All-time totals will be shown.'.tr),
+            'The most recent year end will be removed and that year will join the current one again. Use this if you closed on the wrong date.\n\nNothing is deleted.'
+                .tr),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -423,7 +470,7 @@ class _PurchaseListContentState extends State<_PurchaseListContent> {
           TextButton(
               onPressed: () => Navigator.pop(ctx, true),
               style: TextButton.styleFrom(foregroundColor: Colors.red),
-              child: Text('Clear'.tr)),
+              child: Text('Re-open'.tr)),
         ],
       ),
     );

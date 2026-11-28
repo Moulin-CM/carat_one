@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../../services/ads_service.dart';
 import '../../viewmodels/settings_viewmodel.dart';
 import '../export_import/export_import_view.dart';
+import '../financial_years/financial_years_view.dart';
 import '../../constants/app_translations.dart';
 
 
@@ -198,6 +199,19 @@ class _SettingsViewContentState extends State<_SettingsViewContent> {
                     title: 'Data Management'.tr,
                     icon: Icons.storage_rounded,
                     children: [
+                      _buildActionButton(
+                        'Financial Years'.tr,
+                        'See every year\'s figures and records'.tr,
+                        Icons.history_rounded,
+                        Colors.teal,
+                        () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => const FinancialYearsView(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
                       _buildActionButton(
                         'Export / Import'.tr,
                         'Backup and restore your invoices'.tr,

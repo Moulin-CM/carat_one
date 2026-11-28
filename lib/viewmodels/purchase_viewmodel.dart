@@ -4,6 +4,8 @@ import '../models/expense_model.dart';
 import '../models/withdrawal_model.dart';
 import '../models/invoice_model.dart';
 import '../models/app_settings_model.dart';
+import '../models/carry_forward.dart';
+import '../models/financial_year.dart';
 import '../models/stock_valuation_item.dart';
 import '../models/ledger_entry.dart';
 export '../models/ledger_entry.dart';
@@ -42,17 +44,49 @@ class PurchaseViewModel extends ChangeNotifier {
     super.dispose();
   }
 
+  /// Purchases for the year being viewed, narrowed by any search.
+  ///
+  /// The list used to show every lot ever bought while the totals above it
+  /// covered one financial year, so the two never agreed after a year end.
   List<PurchaseModel> get purchases {
-    if (_searchQuery.isEmpty) return _purchases;
-    return _purchases.where((p) {
-      final q = _searchQuery.toLowerCase();
-      return p.sellerName.toLowerCase().contains(q) ||
-          p.brokerName.toLowerCase().contains(q) ||
-          p.size.toLowerCase().contains(q);
-    }).toList();
+    final year = selectedYear;
+    final inYear =
+        _purchases.where((p) => year.contains(p.buyDate)).toList();
+    if (_searchQuery.isEmpty) return inYear;
+    final q = _searchQuery.toLowerCase();
+    return inYear
+        .where((p) =>
+            p.sellerName.toLowerCase().contains(q) ||
+            p.brokerName.toLowerCase().contains(q) ||
+            p.size.toLowerCase().contains(q))
+        .toList();
   }
 
-  List<ExpenseModel> get expenses => List.unmodifiable(_expenses);
+  /// Roj mel entries for the year being viewed.
+  List<ExpenseModel> get expenses {
+    final year = selectedYear;
+    return List.unmodifiable(
+        _expenses.where((e) => year.contains(e.expenseDate)));
+  }
+
+  /// Loads state directly, bypassing Firebase, so the financial-year and
+  /// carry-forward rules can be checked against DashboardViewModel — the
+  /// two screens show the same figures and must not drift apart.
+  @visibleForTesting
+  void seedForTest({
+    List<PurchaseModel> purchases = const [],
+    List<InvoiceModel> invoices = const [],
+    List<WithdrawalModel> withdrawals = const [],
+    List<ExpenseModel> expenses = const [],
+    AppSettingsModel? settings,
+  }) {
+    _purchases = List.of(purchases);
+    _invoices = List.of(invoices);
+    _withdrawals = List.of(withdrawals);
+    _expenses = List.of(expenses);
+    if (settings != null) _settings = settings;
+    _hasLoadedOnce = true;
+  }
 
   bool get isLoading => _isLoading;
   bool get isSyncing => _isSyncing;
@@ -60,12 +94,26 @@ class PurchaseViewModel extends ChangeNotifier {
   bool get isEmpty => purchases.isEmpty;
 
   AppSettingsModel get settings => _settings;
-  DateTime? get yearEndDate => _settings.yearEndDate;
-  DateTime? get currentYearStart => _settings.currentYearStart();
-  double get manualOpeningCarat => _settings.manualOpeningCarat;
-  double get manualOpeningAmount => _settings.manualOpeningAmount;
+  /// The most recent year-end close, or null if the books have never been
+  /// closed. Reads from the full schedule, not the legacy single field,
+  /// so the badge keeps showing the real date after a close is recorded.
+  DateTime? get yearEndDate => _settings.yearEndSchedule.lastClose;
 
-  double get manualOpeningExpenseAmount => _settings.manualOpeningExpenseAmount;
+  /// Every close on record, for the Financial Years screen.
+  FinancialYearSchedule get yearEndSchedule => _settings.yearEndSchedule;
+
+  DateTime? get currentYearStart => _settings.currentYearStart();
+  // The Opening cards hold a single global carry-forward figure that
+  // describes the year currently open. Looking back at a closed year must
+  // not stamp today's number onto it, so they read as zero there and the
+  // automatic carry-forward is used instead.
+  double get manualOpeningCarat =>
+      isViewingCurrentYear ? _settings.manualOpeningCarat : 0.0;
+  double get manualOpeningAmount =>
+      isViewingCurrentYear ? _settings.manualOpeningAmount : 0.0;
+
+  double get manualOpeningExpenseAmount =>
+      isViewingCurrentYear ? _settings.manualOpeningExpenseAmount : 0.0;
 
   List<StockValuationItem> get stockValuationItems =>
       List.unmodifiable(_settings.stockValuationItems);
@@ -74,33 +122,91 @@ class PurchaseViewModel extends ChangeNotifier {
   double get stockValuationCarats => _settings.stockValuationItems
       .fold(0.0, (sum, item) => sum + item.carats);
 
+  /// The financial year in progress.
+  FinancialYear get currentYear => _settings.currentFinancialYear();
+
+  /// The year the Purchase and Roj mel screens are showing. Defaults to
+  /// the open year so the tabs match the Dashboard; the user can switch to
+  /// any earlier year from the year selector.
+  FinancialYear? _selectedYear;
+
+  FinancialYear get selectedYear {
+    final chosen = _selectedYear;
+    // A year can stop existing when a close is undone.
+    if (chosen == null || !availableYears.contains(chosen)) {
+      return currentYear;
+    }
+    return chosen;
+  }
+
+  bool get isViewingCurrentYear => selectedYear == currentYear;
+
+  /// Every year on record, newest first.
+  List<FinancialYear> get availableYears => _settings.yearEndSchedule.all();
+
+  void selectYear(FinancialYear year) {
+    _selectedYear = year;
+    notifyListeners();
+  }
+
   /// Purchases that fall inside the currently active financial year and
   /// participate in financial totals. "For Other" entries are always
   /// excluded — they are kept for records only.
+  ///
+  /// Bounded at both ends by [FinancialYear.contains]; the previous filter
+  /// only checked "not before the start", so a lot dated into next year
+  /// was counted in this one.
   List<PurchaseModel> get _purchasesInCurrentYear {
-    final start = currentYearStart;
-    final base = _purchases.where((p) => !p.isForOther);
-    if (start == null) return base.toList();
-    return base.where((p) => !p.buyDate.isBefore(start)).toList();
+    final year = selectedYear;
+    return _purchases
+        .where((p) => !p.isForOther && year.contains(p.buyDate))
+        .toList();
   }
 
   List<InvoiceModel> get _sellInvoicesInCurrentYear {
-    final start = currentYearStart;
-    final base = _invoices.where((inv) => !inv.isForOther);
-    if (start == null) return base.toList();
-    return base.where((inv) => !inv.invoiceDate.isBefore(start)).toList();
+    final year = selectedYear;
+    return _invoices
+        .where((inv) => !inv.isForOther && year.contains(inv.invoiceDate))
+        .toList();
   }
 
+  /// Withdrawals taken during this financial year.
+  List<WithdrawalModel> get _withdrawalsInCurrentYear {
+    final year = selectedYear;
+    return _withdrawals.where((w) => year.contains(w.takenDate)).toList();
+  }
+
+  /// Unsold stock carried into this year from everything before it.
+  CarryForward get carriedForward => CarryForward.compute(
+        purchases: _purchases,
+        invoices: _invoices,
+        year: selectedYear,
+      );
+
+  /// Whether the user carries stock across year ends by hand.
+  ///
+  /// The Opening cards were the only way to do it before the automatic
+  /// carry-forward existed. When either is set, the typed figures are used
+  /// unchanged — both in the totals and on the tiles — so an existing
+  /// user's screen reads exactly as it did before. Counting the automatic
+  /// figure on top would double their stock.
+  bool get _usesManualOpening =>
+      manualOpeningCarat != 0 || _settings.manualOpeningSellCarat != 0;
+
   double get openingTotalCarat {
-    final sum = _purchasesInCurrentYear
-        .fold(0.0, (sum, p) => sum + p.totalCarat);
-    return sum + manualOpeningCarat;
+    final bought =
+        _purchasesInCurrentYear.fold(0.0, (sum, p) => sum + p.totalCarat);
+    return bought +
+        (_usesManualOpening ? manualOpeningCarat : carriedForward.carat);
   }
 
   double get openingTotalAmount {
-    final sum = _purchasesInCurrentYear
-        .fold(0.0, (sum, p) => sum + p.netAmount);
-    return sum + manualOpeningAmount;
+    final bought =
+        _purchasesInCurrentYear.fold(0.0, (sum, p) => sum + p.netAmount);
+    if (_usesManualOpening || manualOpeningAmount != 0) {
+      return bought + manualOpeningAmount;
+    }
+    return bought + carriedForward.amount;
   }
 
   /// Carats still on hand this FY = opening − sold, where sold mirrors the
@@ -115,9 +221,16 @@ class PurchaseViewModel extends ChangeNotifier {
   /// manual carry-forward plus every in-FY invoice's totalCarat — so the
   /// Purchase and Sell screens agree, including sales drawn from prior-year
   /// stock or the manual opening pool.
-  double get totalSoldCarat =>
-      _settings.manualOpeningSellCarat +
-      _sellInvoicesInCurrentYear.fold(0.0, (sum, inv) => sum + inv.totalCarat);
+  double get totalSoldCarat {
+    final sold =
+        _sellInvoicesInCurrentYear.fold(0.0, (sum, inv) => sum + inv.totalCarat);
+    // With automatic carry-forward the opening figure is already net of
+    // prior sales, so adding the hand-entered sold carry-forward here
+    // would subtract the same carats twice.
+    return _usesManualOpening
+        ? _settings.manualOpeningSellCarat + sold
+        : sold;
+  }
 
   /// Carats still owed to sellers across all in-FY purchases.
   double get totalPendingPaymentCarat =>
@@ -144,7 +257,19 @@ class PurchaseViewModel extends ChangeNotifier {
   double get totalProfitOrLoss =>
       (totalSellAmount + stockValuationTotal) - openingTotalAmount;
 
-  double get outstandingWithdrawals => _withdrawals
+  /// Money taken out during this financial year and not yet returned.
+  ///
+  /// Year-scoped by the date the money went out, matching
+  /// DashboardViewModel.outstandingWithdrawals — the two screens show the
+  /// same Net Profit and must agree on its inputs. See that getter for why
+  /// a prior year's loan is not charged again here.
+  double get outstandingWithdrawals => _withdrawalsInCurrentYear
+      .where((w) => !w.isReturned)
+      .fold(0.0, (sum, w) => sum + w.amount);
+
+  /// Every rupee still out on loan, whenever it was taken — a running
+  /// balance, not a yearly figure.
+  double get outstandingWithdrawalsAllTime => _withdrawals
       .where((w) => !w.isReturned)
       .fold(0.0, (sum, w) => sum + w.amount);
 
@@ -160,7 +285,7 @@ class PurchaseViewModel extends ChangeNotifier {
   List<LedgerEntry> get ledgerEntries {
     final entries = <LedgerEntry>[];
 
-    for (final e in _expenses) {
+    for (final e in expenses) {
       entries.add(LedgerEntry(
         id: 'expense_${e.id}',
         kind: LedgerEntryKind.expense,
@@ -180,20 +305,40 @@ class PurchaseViewModel extends ChangeNotifier {
     return entries;
   }
 
-  double get ledgerDebitsPaid => _expenses
+  /// Debits paid out during the year being viewed.
+  double get ledgerDebitsPaid => expenses
       .where((e) => !e.isCredit)
       .fold(0.0, (sum, e) => sum + e.amount);
 
-  double get ledgerCreditsPaid => _expenses
+  /// Credits received during the year being viewed.
+  double get ledgerCreditsPaid => expenses
       .where((e) => e.isCredit)
       .fold(0.0, (sum, e) => sum + e.amount);
 
-  /// Available balance shown in the Expenses summary. Computed strictly
-  /// from Credits received minus Debits paid out. The user-entered
-  /// Opening Amount is shown for reference only and does not affect the
-  /// spendable pool.
-  double get ledgerFinalAmount =>
-      ledgerCreditsPaid - ledgerDebitsPaid;
+  /// Cash already in the box when the viewed year opened — every credit
+  /// less every debit dated before it.
+  ///
+  /// Keeps the Roj mel screen adding up: opening + credits − debits =
+  /// [ledgerFinalAmount], the way a statement reconciles against its
+  /// opening balance.
+  double get ledgerOpeningBalance {
+    final start = selectedYear.start;
+    if (start == null) return 0;
+    return _expenses
+        .where((e) => e.expenseDate.isBefore(start))
+        .fold(0.0, (sum, e) => sum + (e.isCredit ? e.amount : -e.amount));
+  }
+
+  /// Cash actually available right now: Credits received minus Debits paid
+  /// out, across every year.
+  ///
+  /// Deliberately not year-scoped — the cash box does not empty itself
+  /// when the books are closed, and this is what the spend check below
+  /// relies on. Mirrors DashboardViewModel.ledgerAvailableAmount. The
+  /// user-entered Opening Amount is shown for reference only and does not
+  /// affect the spendable pool.
+  double get ledgerFinalAmount => _expenses
+      .fold(0.0, (sum, e) => sum + (e.isCredit ? e.amount : -e.amount));
 
   /// Whether [amount] can be debited right now without overdrawing the
   /// available balance. A zero amount is always allowed (form-level
@@ -328,10 +473,40 @@ class PurchaseViewModel extends ChangeNotifier {
     }
   }
 
+  /// Closes the financial year on [date] — the Diwali the user picked.
+  ///
+  /// The year up to and including [date] is sealed and a fresh one opens
+  /// the next morning, which is what resets the Dashboard. Nothing is
+  /// deleted: every record keeps its own date and stays readable under the
+  /// year it belongs to.
+  ///
+  /// Passing null removes the most recent close, re-opening the year that
+  /// was sealed — the way to undo a date picked by mistake.
   Future<void> setYearEndDate(DateTime? date) async {
+    final schedule = _settings.yearEndSchedule;
+    if (date == null) {
+      final last = schedule.lastClose;
+      if (last == null) return;
+      await _applySchedule(schedule.withoutClose(last));
+      return;
+    }
+    await _applySchedule(schedule.withClose(date));
+  }
+
+  /// Removes the close on [date], re-joining the year it sealed with the
+  /// one after it.
+  Future<void> reopenYearEndedOn(DateTime date) =>
+      _applySchedule(_settings.yearEndSchedule.withoutClose(date));
+
+  /// Persists [schedule] as the full set of closes.
+  ///
+  /// The legacy single `yearEndDate` is folded into the list and cleared,
+  /// so a close recorded under the old scheme is never counted twice once
+  /// it also appears in [AppSettingsModel.yearEndDates].
+  Future<void> _applySchedule(FinancialYearSchedule schedule) async {
     _settings = _settings.copyWith(
-      yearEndDate: date,
-      clearYearEndDate: date == null,
+      yearEndDates: List.of(schedule.closes),
+      clearYearEndDate: true,
     );
     await SettingsService.saveSettings(_settings);
     notifyListeners();

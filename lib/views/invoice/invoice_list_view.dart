@@ -17,6 +17,7 @@ import '../subscription/subscription_plans_view.dart';
 import 'invoice_form_view.dart';
 import 'invoice_details_view.dart';
 import '../../constants/app_translations.dart';
+import '../../widgets/year_selector.dart';
 import 'package:flutter/foundation.dart';
 
 
@@ -307,14 +308,25 @@ class _InvoiceListViewContentState extends State<_InvoiceListViewContent> {
 
   Widget _yearEndBadge(BuildContext context, InvoiceListViewModel vm) {
     final end = vm.yearEndDate;
+    // Reads as the action when no year has been closed yet, and as the
+    // record of the last close once one has.
     final label = end == null
-        ? 'Set Year End'.tr
+        ? 'Close Year'.tr
         : '${'FY End: '.tr}${DateFormat('dd MMM yyyy'.tr).format(end)}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 6,
         children: [
+          // Which year the list and totals below are showing.
+          YearSelector(
+            selected: vm.selectedYear,
+            available: vm.availableYears,
+            onSelected: vm.selectYear,
+          ),
           InkWell(
             onTap: () => _pickYearEnd(context, vm),
             borderRadius: BorderRadius.circular(20),
@@ -389,18 +401,43 @@ class _InvoiceListViewContentState extends State<_InvoiceListViewContent> {
 
   Future<void> _pickYearEnd(
       BuildContext context, InvoiceListViewModel vm) async {
-    final initial =
-        vm.yearEndDate ?? DateTime(DateTime.now().year, 3, 31);
+    // Mirrors the Purchase tab's picker: Diwali moves every year, so there
+    // is no recurring default, and a date on or before the previous close
+    // would create an out-of-order year.
+    final lastClose = vm.yearEndDate;
     final picked = await showDatePicker(
       context: context,
-      initialDate: initial,
-      firstDate: DateTime(2000),
+      initialDate: DateTime.now(),
+      firstDate: lastClose?.add(const Duration(days: 1)) ?? DateTime(2000),
       lastDate: DateTime(2100),
       helpText: 'Select Financial Year End'.tr,
     );
-    if (picked != null) {
-      await vm.setYearEndDate(picked);
-    }
+    if (picked == null || !context.mounted) return;
+
+    final formatted = DateFormat('dd MMM yyyy'.tr).format(picked);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Close Financial Year?'.tr),
+        content: Text(
+          '${'The year ending'.tr} $formatted ${'will be closed and a new one will start the next day. Totals on the Dashboard start fresh.'.tr}\n\n'
+          '${'Nothing is deleted — every bill, purchase and entry stays, and you can view any year from Financial Years.'.tr}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel'.tr),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Close Year'.tr),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    await vm.setYearEndDate(picked);
   }
 
   Widget _buildSearchAndFilter(BuildContext context, InvoiceListViewModel viewModel) {

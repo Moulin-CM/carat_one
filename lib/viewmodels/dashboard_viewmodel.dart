@@ -4,6 +4,8 @@ import '../models/purchase_model.dart';
 import '../models/withdrawal_model.dart';
 import '../models/expense_model.dart';
 import '../models/app_settings_model.dart';
+import '../models/carry_forward.dart';
+import '../models/financial_year.dart';
 import '../models/user_profile_model.dart';
 import '../services/invoice_storage_service.dart';
 import '../services/purchase_storage_service.dart';
@@ -14,8 +16,13 @@ import '../services/auth_service.dart';
 import '../services/user_service.dart';
 
 class DashboardViewModel extends ChangeNotifier {
-  final AuthService _authService = AuthService();
-  final UserService _userService = UserService();
+  // Built on first use rather than at construction. Both reach for
+  // FirebaseAuth.instance in their field initialisers, which would
+  // otherwise make this view model impossible to construct without a live
+  // Firebase app — including in tests. Runtime behaviour is unchanged:
+  // the first touch still happens inside loadInvoices().
+  late final AuthService _authService = AuthService();
+  late final UserService _userService = UserService();
   List<InvoiceModel> _invoices = [];
   List<PurchaseModel> _purchases = [];
   List<WithdrawalModel> _withdrawals = [];
@@ -31,49 +38,152 @@ class DashboardViewModel extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
   UserProfileModel? get userProfile => _userProfile;
 
-  /// Number of sell entries (formerly "Total Invoices"). Includes every
-  /// invoice record regardless of cash/bill mode or financial year.
-  int get totalSells => _invoices.length;
+  /// Loads state directly, bypassing Firebase, so the financial-year
+  /// scoping of every figure below can be exercised in tests.
+  ///
+  /// [loadInvoices] is the only other way to populate this view model and
+  /// it needs a signed-in user and a live database, which would make the
+  /// year-boundary rules untestable.
+  @visibleForTesting
+  void seedForTest({
+    List<InvoiceModel> invoices = const [],
+    List<PurchaseModel> purchases = const [],
+    List<WithdrawalModel> withdrawals = const [],
+    List<ExpenseModel> expenses = const [],
+    AppSettingsModel? settings,
+  }) {
+    _invoices = List.of(invoices);
+    _purchases = List.of(purchases);
+    _withdrawals = List.of(withdrawals);
+    _expenses = List.of(expenses);
+    if (settings != null) _settings = settings;
+    _hasLoadedOnce = true;
+  }
 
-  /// Number of purchase entries across all time.
-  int get totalPurchases => _purchases.length;
+  /// Number of sell entries this financial year, in both cash and bill
+  /// mode. "For Other" records are excluded, matching every other figure
+  /// on this screen.
+  ///
+  /// This used to count every invoice ever recorded, so the tile kept
+  /// climbing across year ends while the money tiles beside it reset.
+  int get totalSells => _invoicesInCurrentYear.length;
 
-  /// Carats still on hand for the current FY. Mirrors the Purchase tab's
-  /// Remaining tile: opening carats (in-FY purchases + manual carry-forward)
-  /// minus sold carats (in-FY invoices + manual carry-forward), so the two
-  /// screens never disagree even when sales draw from prior-year stock.
+  /// Number of purchase entries this financial year. Was also an all-time
+  /// count — see [totalSells].
+  int get totalPurchases => _purchasesInCurrentYear.length;
+
+  /// Unsold stock carried into this year from everything before it.
+  CarryForward get carriedForward => CarryForward.compute(
+        purchases: _purchases,
+        invoices: _invoices,
+        year: currentYear,
+      );
+
+  /// Net carats opening this year.
+  ///
+  /// Prefers the hand-entered Opening Carat / Opening Carats figures when
+  /// the user has set either of them. Those were the only way to carry
+  /// stock across a year end before this, so a user who already typed last
+  /// year's closing stock keeps exactly the numbers they had — adding the
+  /// automatic figure on top would count the same diamonds twice. With
+  /// both left at zero the carry-forward is computed from the records.
+  double get openingCaratNet {
+    final manualIn = _settings.manualOpeningCarat;
+    final manualOut = _settings.manualOpeningSellCarat;
+    if (manualIn != 0 || manualOut != 0) return manualIn - manualOut;
+    return carriedForward.carat;
+  }
+
+  /// What the opening stock cost. Same manual-override rule as
+  /// [openingCaratNet].
+  double get openingBuyAmount {
+    if (_settings.manualOpeningAmount != 0) {
+      return _settings.manualOpeningAmount;
+    }
+    if (_settings.manualOpeningCarat != 0 ||
+        _settings.manualOpeningSellCarat != 0) {
+      // Carats were set by hand but no amount was — honour that rather
+      // than mixing a typed carat figure with a computed cost.
+      return 0;
+    }
+    return carriedForward.amount;
+  }
+
+  /// Carats still on hand. Mirrors the Purchase tab's Remaining tile:
+  /// stock carried in, plus everything bought this year, less everything
+  /// sold this year — so the two screens never disagree even when sales
+  /// draw on prior-year stock.
   double get totalRemainingCarat {
-    final opening = _settings.manualOpeningCarat +
+    final bought =
         _purchasesInCurrentYear.fold(0.0, (sum, p) => sum + p.totalCarat);
-    final sold = _settings.manualOpeningSellCarat +
+    final sold =
         _invoicesInCurrentYear.fold(0.0, (sum, inv) => sum + inv.totalCarat);
-    final diff = opening - sold;
+    final diff = openingCaratNet + bought - sold;
     return diff < 0 ? 0 : diff;
   }
 
-  DateTime? get _yearStart => _settings.currentYearStart();
+  /// The financial year this screen reports on.
+  ///
+  /// Every figure below is scoped to it. Prior years are not deleted or
+  /// hidden — they stay readable on the Financial Years screen.
+  FinancialYear get currentYear => _settings.currentFinancialYear();
 
+  /// Records are matched with [FinancialYear.contains], which bounds the
+  /// window at both ends. The old filter only checked "not before the
+  /// start", so a record dated into next year was counted in this one.
   List<PurchaseModel> get _purchasesInCurrentYear {
-    final start = _yearStart;
-    final base = _purchases.where((p) => !p.isForOther);
-    if (start == null) return base.toList();
-    return base.where((p) => !p.buyDate.isBefore(start)).toList();
+    final year = currentYear;
+    return _purchases
+        .where((p) => !p.isForOther && year.contains(p.buyDate))
+        .toList();
   }
 
   List<InvoiceModel> get _invoicesInCurrentYear {
-    final start = _yearStart;
-    final base = _invoices.where((inv) => !inv.isForOther);
-    if (start == null) return base.toList();
-    return base.where((inv) => !inv.invoiceDate.isBefore(start)).toList();
+    final year = currentYear;
+    return _invoices
+        .where((inv) => !inv.isForOther && year.contains(inv.invoiceDate))
+        .toList();
   }
 
-  double get totalRevenue =>
-      _invoices.fold(0.0, (sum, invoice) => sum + invoice.grandTotal);
+  /// Withdrawals taken during this financial year, matched on the date the
+  /// money went out.
+  List<WithdrawalModel> get _withdrawalsInCurrentYear {
+    final year = currentYear;
+    return _withdrawals.where((w) => year.contains(w.takenDate)).toList();
+  }
 
-  /// Buy total for the current FY plus any manual carry-forward entered on
-  /// the Purchase tab. Mirrors the Opening Amount shown there.
+  /// Roj mel entries dated inside this financial year.
+  List<ExpenseModel> get _expensesInCurrentYear {
+    final year = currentYear;
+    return _expenses.where((e) => year.contains(e.expenseDate)).toList();
+  }
+
+  // ---------------------------------------------------------------------
+  // Running balances — deliberately NOT year-scoped.
+  //
+  // A bill left unpaid in March is still unpaid in April, and cash in the
+  // Roj mel box does not empty itself on the 1st. These feed the pending
+  // tiles and Net Position, which answer "where do I stand right now",
+  // not "what did I trade this year". Only "For Other" records are
+  // excluded, as everywhere else.
+  // ---------------------------------------------------------------------
+
+  List<InvoiceModel> get _financialInvoices =>
+      _invoices.where((inv) => !inv.isForOther).toList();
+
+  List<PurchaseModel> get _financialPurchases =>
+      _purchases.where((p) => !p.isForOther).toList();
+
+  double get totalRevenue =>
+      _invoicesInCurrentYear.fold(0.0, (sum, invoice) => sum + invoice.grandTotal);
+
+  /// Buy total for this year, including what the opening stock cost.
+  ///
+  /// Opening stock is a real cost of this year's trading: without it,
+  /// selling diamonds carried over from last year would look like pure
+  /// profit. Mirrors the Opening Amount shown on the Purchase tab.
   double get totalBuyAmount =>
-      _settings.manualOpeningAmount +
+      openingBuyAmount +
       _purchasesInCurrentYear.fold(0.0, (sum, p) => sum + p.netAmount);
 
   /// Sell total for the current FY plus any manual carry-forward entered on
@@ -86,7 +196,21 @@ class DashboardViewModel extends ChangeNotifier {
   /// Purchase tab so the Dashboard and Purchase summary never disagree.
   double get totalSalesProfit => totalSellAmount - totalBuyAmount;
 
-  double get outstandingWithdrawals => _withdrawals
+  /// Money taken out during this financial year and not yet returned.
+  ///
+  /// Scoped by the date the money went out. A withdrawal taken in an
+  /// earlier year already reduced *that* year's Net Profit, so charging it
+  /// again here would penalise the same rupees twice over a business's
+  /// lifetime. Use [outstandingWithdrawalsAllTime] for "how much of my
+  /// money is out there right now", which is a different question.
+  double get outstandingWithdrawals => _withdrawalsInCurrentYear
+      .where((w) => !w.isReturned)
+      .fold(0.0, (sum, w) => sum + w.amount);
+
+  /// Every rupee still out on loan, whenever it was taken. This is a
+  /// running balance, not a yearly figure, so it deliberately does not
+  /// reset at year end.
+  double get outstandingWithdrawalsAllTime => _withdrawals
       .where((w) => !w.isReturned)
       .fold(0.0, (sum, w) => sum + w.amount);
 
@@ -101,7 +225,7 @@ class DashboardViewModel extends ChangeNotifier {
 
   /// Roj mel debits the user tagged as business expenses. Ordinary day-book
   /// debits are ignored here — only tagged entries hit profitability.
-  double get businessExpensesTotal => _expenses
+  double get businessExpensesTotal => _expensesInCurrentYear
       .where((e) => !e.isCredit && e.isBusinessExpense)
       .fold(0.0, (sum, e) => sum + e.amount);
 
@@ -112,43 +236,51 @@ class DashboardViewModel extends ChangeNotifier {
   double get netProfitWithStock =>
       stockValuationTotal + netProfitOrLoss - businessExpensesTotal;
 
-  /// Money still receivable from buyers across all in-FY invoices.
+  /// Money still receivable from buyers, from invoices of any year.
   /// Each invoice's outstanding amount uses its own average rate, so mixed
   /// invoices sum exactly. Mirrors the [pendingInvoices] filter so the
   /// header total never includes invoices the list already hides.
-  double get pendingSellAmount => _invoicesInCurrentYear
+  ///
+  /// This was scoped to the current financial year, which meant a buyer
+  /// who still owed money from March silently stopped counting on 1 April
+  /// and the dashboard read healthier than the real position.
+  double get pendingSellAmount => _financialInvoices
       .where((inv) => !inv.isFullyPaid)
       .fold(0.0, (sum, inv) => sum + (inv.remainingCarat * inv.averageRate));
 
-  /// Money still owed to sellers across all in-FY purchase lots. Each lot is
-  /// priced at its own effective purchase rate so mixed-rate inventory sums
-  /// accurately. Mirrors the [pendingPurchases] filter so the header total
-  /// never includes lots the list already hides.
-  double get pendingPurchaseAmount => _purchasesInCurrentYear
+  /// Money still owed to sellers, from purchase lots of any year. Each lot
+  /// is priced at its own effective purchase rate so mixed-rate inventory
+  /// sums accurately. Mirrors the [pendingPurchases] filter so the header
+  /// total never includes lots the list already hides.
+  ///
+  /// Carried forward for the same reason as [pendingSellAmount] — a debt
+  /// does not clear itself because the year turned over.
+  double get pendingPurchaseAmount => _financialPurchases
       .where((p) => !p.isFullyPaid)
       .fold(
         0.0,
         (sum, p) => sum + (p.remainingPaymentCarat * p.effectivePurchaseRate),
       );
 
-  /// In-FY invoices that still have an outstanding receivable from the buyer,
-  /// oldest invoice first. Drives the "Pending from Buyers" detail screen.
-  /// Uses [InvoiceModel.isFullyPaid] so that Mark-as-Paid entries and
-  /// installment-settled entries (within the 0.0001 ct tolerance) drop out.
+  /// Invoices of any year that still have an outstanding receivable from
+  /// the buyer, oldest invoice first. Drives the "Pending from Buyers"
+  /// detail screen. Uses [InvoiceModel.isFullyPaid] so that Mark-as-Paid
+  /// entries and installment-settled entries (within the 0.0001 ct
+  /// tolerance) drop out.
   List<InvoiceModel> get pendingInvoices {
-    final list = _invoicesInCurrentYear
+    final list = _financialInvoices
         .where((inv) => !inv.isFullyPaid)
         .toList();
     list.sort((a, b) => a.invoiceDate.compareTo(b.invoiceDate));
     return list;
   }
 
-  /// In-FY purchase lots that still owe money to the seller, oldest lot
-  /// first. Drives the "Pending to Sellers" detail screen. Uses
+  /// Purchase lots of any year that still owe money to the seller, oldest
+  /// lot first. Drives the "Pending to Sellers" detail screen. Uses
   /// [PurchaseModel.isFullyPaid] so that Mark-as-Paid lots and
   /// installment-settled lots (within the 0.0001 ct tolerance) drop out.
   List<PurchaseModel> get pendingPurchases {
-    final list = _purchasesInCurrentYear
+    final list = _financialPurchases
         .where((p) => !p.isFullyPaid)
         .toList();
     list.sort((a, b) => a.buyDate.compareTo(b.buyDate));
@@ -159,6 +291,9 @@ class DashboardViewModel extends ChangeNotifier {
   /// paid out. Mirrors the "Available" tile on the Roj mel screen, so the
   /// two never disagree. The Opening Amount is reference-only and is
   /// deliberately excluded here as well.
+  ///
+  /// A running balance across every year — the cash box does not empty
+  /// itself when the financial year turns over. Do not year-scope this.
   double get ledgerAvailableAmount {
     final credits = _expenses
         .where((e) => e.isCredit)
@@ -173,6 +308,11 @@ class DashboardViewModel extends ChangeNotifier {
   /// Available. Positive means receivables plus cash on hand cover what is
   /// owed to sellers; negative means more is owed to sellers than is
   /// receivable from buyers and held in the day-book combined.
+  ///
+  /// All three parts are running balances, so this answers "where do I
+  /// stand today" and does not reset at year end. It previously mixed
+  /// scopes — in-year receivables and payables against all-time cash —
+  /// which made it impossible to reconcile against any single period.
   double get netPositionAmount =>
       pendingSellAmount - pendingPurchaseAmount + ledgerAvailableAmount;
 

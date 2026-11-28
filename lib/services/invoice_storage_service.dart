@@ -144,6 +144,42 @@ class InvoiceStorageService {
     }
   }
 
+  /// Removes every invoice whose id is in [ids], in one local write and
+  /// one remote update.
+  ///
+  /// [deleteInvoice] re-reads and rewrites the whole store per call, so
+  /// deleting a financial year one id at a time would be O(n^2) and fire a
+  /// request per record. Returns the number actually removed.
+  static Future<int> deleteMany(Iterable<String> ids) async {
+    final targets = ids.toSet();
+    if (targets.isEmpty) return 0;
+
+    final user = await _getUser();
+    if (user == null) {
+      throw StateError('InvoiceStorageService: user is not logged in.'.tr);
+    }
+    final uid = user.uid;
+
+    final invoices = await getAllInvoices();
+    final before = invoices.length;
+    invoices.removeWhere((inv) => targets.contains(inv.id));
+    final removed = before - invoices.length;
+    if (removed == 0) return 0;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_getLocalStorageKey(uid),
+        jsonEncode(invoices.map((inv) => inv.toJson()).toList()));
+
+    try {
+      // A single multi-path update: setting a child to null deletes it.
+      await _getUserInvoiceRef(uid)
+          .update({for (final id in targets) id: null});
+    } catch (e) {
+      debugPrint('[InvoiceStorage] Remote bulk delete failed: $e');
+    }
+    return removed;
+  }
+
   // ─── Private helpers ──────────────────────────────────────────────────────
 
   static Future<List<InvoiceModel>> _parseSnapshot(DataSnapshot snapshot) async {

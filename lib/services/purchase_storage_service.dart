@@ -198,4 +198,40 @@ class PurchaseStorageService {
       }
     }
   }
+
+  /// Removes every record whose id is in [ids], in one local write and one
+  /// remote update.
+  ///
+  /// deletePurchase re-reads and rewrites the whole store per call, so
+  /// deleting a financial year one id at a time would be O(n^2) and fire a
+  /// request per record. Returns the number actually removed.
+  static Future<int> deleteMany(Iterable<String> ids) async {
+    final targets = ids.toSet();
+    if (targets.isEmpty) return 0;
+
+    final user = await _getUser();
+    if (user == null) return 0;
+    final uid = user.uid;
+
+    final all = await getAllPurchases();
+    final before = all.length;
+    all.removeWhere((p) => targets.contains(p.id));
+    final removed = before - all.length;
+    if (removed == 0) return 0;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        _localKey(uid), jsonEncode(all.map((p) => p.toJson()).toList()));
+
+    try {
+      // A single multi-path update: setting a child to null deletes it.
+      await _getUserRef(uid)
+          .update({for (final id in targets) id: null});
+    } catch (_) {
+      // The local copy is already correct; the remote catches up on the
+      // next successful write, as elsewhere in this service.
+    }
+    return removed;
+  }
+
 }

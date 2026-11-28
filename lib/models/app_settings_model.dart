@@ -1,3 +1,4 @@
+import 'financial_year.dart';
 import 'stock_valuation_item.dart';
 
 class AppSettingsModel {
@@ -18,10 +19,21 @@ class AppSettingsModel {
   bool enableNotifications = true;
   bool autoSaveDraft = true;
 
-  // Financial Year settings. `yearEndDate` marks the last day of the current
-  // financial year. The new year starts automatically on the day after.
-  // When null, no year filtering is applied (lifetime totals are used).
+  // Financial Year settings.
+  //
+  // The books close on Diwali, which moves every year, so the year end
+  // cannot be a repeating month/day. Instead the user picks each year's
+  // closing date and the app records it here. Every entry is the last day
+  // of the year it closes; the next year starts the day after.
+  //
+  // `yearEndDate` is the legacy single-date field. It is still read so no
+  // existing user record has to be rewritten, and it is folded into
+  // [yearEndDates] as the first close — see [yearEndSchedule].
   DateTime? yearEndDate;
+
+  /// Every year-end the user has closed on, newest or oldest order
+  /// irrelevant — [yearEndSchedule] sorts and de-duplicates.
+  List<DateTime> yearEndDates = [];
 
   // Manual carry-forward values that the user can enter by tapping the
   // Opening Carat / Opening Amount cards on the Purchase and Invoice tabs.
@@ -51,6 +63,7 @@ class AppSettingsModel {
         enableNotifications = json['enableNotifications'] ?? true,
         autoSaveDraft = json['autoSaveDraft'] ?? true,
         yearEndDate = _parseDate(json['yearEndDate']),
+        yearEndDates = _parseDateList(json['yearEndDates']),
         manualOpeningCarat = (json['manualOpeningCarat'] ?? 0.0).toDouble(),
         manualOpeningAmount = (json['manualOpeningAmount'] ?? 0.0).toDouble(),
         manualOpeningSellCarat =
@@ -68,6 +81,19 @@ class AppSettingsModel {
         .whereType<Map>()
         .map((e) => StockValuationItem.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+  }
+
+  /// Reads the stored list of year-end closes. Unparseable entries are
+  /// skipped rather than failing the whole settings load — a single bad
+  /// date must not lock the user out of their books.
+  static List<DateTime> _parseDateList(dynamic raw) {
+    if (raw is! List) return [];
+    final dates = <DateTime>[];
+    for (final entry in raw) {
+      final parsed = _parseDate(entry);
+      if (parsed != null) dates.add(parsed);
+    }
+    return dates;
   }
 
   static DateTime? _parseDate(dynamic raw) {
@@ -91,6 +117,8 @@ class AppSettingsModel {
         'enableNotifications': enableNotifications,
         'autoSaveDraft': autoSaveDraft,
         'yearEndDate': yearEndDate?.toIso8601String(),
+        'yearEndDates':
+            yearEndDates.map((d) => d.toIso8601String()).toList(),
         'manualOpeningCarat': manualOpeningCarat,
         'manualOpeningAmount': manualOpeningAmount,
         'manualOpeningSellCarat': manualOpeningSellCarat,
@@ -112,6 +140,7 @@ class AppSettingsModel {
     bool? autoSaveDraft,
     DateTime? yearEndDate,
     bool clearYearEndDate = false,
+    List<DateTime>? yearEndDates,
     double? manualOpeningCarat,
     double? manualOpeningAmount,
     double? manualOpeningSellCarat,
@@ -131,6 +160,7 @@ class AppSettingsModel {
       ..autoSaveDraft = autoSaveDraft ?? this.autoSaveDraft
       ..yearEndDate =
           clearYearEndDate ? null : (yearEndDate ?? this.yearEndDate)
+      ..yearEndDates = yearEndDates ?? List.of(this.yearEndDates)
       ..manualOpeningCarat = manualOpeningCarat ?? this.manualOpeningCarat
       ..manualOpeningAmount = manualOpeningAmount ?? this.manualOpeningAmount
       ..manualOpeningSellCarat =
@@ -143,26 +173,31 @@ class AppSettingsModel {
           stockValuationItems ?? List.of(this.stockValuationItems);
   }
 
-  /// Beginning of the current financial year. Returns null when
-  /// [yearEndDate] is not configured. The returned value is midnight on the
-  /// first day of the active year (i.e. day after the most recently elapsed
-  /// year-end anniversary).
-  DateTime? currentYearStart({DateTime? now}) {
-    final end = yearEndDate;
-    if (end == null) return null;
-    final today = now ?? DateTime.now();
-    final todayMidnight = DateTime(today.year, today.month, today.day);
-    // Year-end anniversary in the current calendar year.
-    DateTime anniversary = DateTime(today.year, end.month, end.day);
-    if (anniversary.isBefore(todayMidnight) ||
-        anniversary.isAtSameMomentAs(todayMidnight)) {
-      // Anniversary has already passed (or is today) → year started the
-      // day after.
-      return anniversary.add(const Duration(days: 1));
-    }
-    // Anniversary still ahead this calendar year → year started after the
-    // previous anniversary.
-    final previous = DateTime(today.year - 1, end.month, end.day);
-    return previous.add(const Duration(days: 1));
-  }
+  /// Every year-end close, including the legacy single [yearEndDate].
+  ///
+  /// Older installs stored one recurring date. Folding it in as a close
+  /// keeps their first year boundary exactly where it was, without
+  /// rewriting any stored record.
+  FinancialYearSchedule get yearEndSchedule => FinancialYearSchedule([
+        if (yearEndDate != null) yearEndDate!,
+        ...yearEndDates,
+      ]);
+
+  /// Whether the books have ever been closed. Until the first Diwali close
+  /// there is a single open year holding everything, which is accurate —
+  /// there is no previous year to separate out yet.
+  bool get hasClosedAYear => yearEndSchedule.hasClosed;
+
+  /// The financial year in progress.
+  FinancialYear currentFinancialYear({DateTime? now}) =>
+      yearEndSchedule.current(now: now);
+
+  /// The financial year that [date] belongs to.
+  FinancialYear financialYearFor(DateTime date) =>
+      yearEndSchedule.forDate(date);
+
+  /// Beginning of the current financial year, or null when the books have
+  /// never been closed and the open year reaches back to the first record.
+  DateTime? currentYearStart({DateTime? now}) =>
+      currentFinancialYear(now: now).start;
 }
