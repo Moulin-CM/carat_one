@@ -1,5 +1,7 @@
 import 'app_settings_model.dart';
 import 'carry_forward.dart';
+import 'closing_position.dart';
+import 'closing_stock.dart';
 import 'expense_model.dart';
 import 'financial_year.dart';
 import 'invoice_model.dart';
@@ -41,6 +43,22 @@ class FinancialYearSummary {
   final double ledgerCredits;
   final double ledgerDebits;
 
+  /// What the unsold stock was worth when this year closed, frozen at the
+  /// close. Null when the year was shut before snapshots existed, or has
+  /// never been valued — distinct from zero, which would claim the stock
+  /// was worthless rather than unrecorded.
+  final ClosingStock? closingStock;
+
+  /// What the stock was worth when the year opened — the previous year's
+  /// snapshot. Null for the first year, which had nothing before it.
+  final ClosingStock? openingStock;
+
+  /// Where the business stood when this year closed. Null for the open
+  /// year, which has not closed, and for years shut before snapshots
+  /// existed. Net Position is a running balance, so this records what it
+  /// was rather than resetting it.
+  final ClosingPosition? closingPosition;
+
   const FinancialYearSummary({
     required this.year,
     required this.sellCount,
@@ -55,6 +73,9 @@ class FinancialYearSummary {
     required this.soldCarat,
     required this.ledgerCredits,
     required this.ledgerDebits,
+    this.closingStock,
+    this.openingStock,
+    this.closingPosition,
   });
 
   /// Sell minus buy, where buy includes what the opening stock cost.
@@ -118,7 +139,11 @@ class FinancialYearSummary {
       openingAmount = settings.manualOpeningAmount;
     } else {
       openingCarat = carried.carat;
-      openingAmount = carried.amount;
+      // The valuation the previous year closed at, falling back to cost
+      // only for years shut before snapshots existed — see
+      // AppSettingsModel.openingStockValueFor.
+      openingAmount =
+          settings.openingStockValueFor(year) ?? carried.amount;
     }
 
     final boughtCarat =
@@ -155,6 +180,9 @@ class FinancialYearSummary {
       ledgerDebits: inYearExpenses
           .where((e) => !e.isCredit)
           .fold(0.0, (sum, e) => sum + e.amount),
+      closingStock: settings.closingStockFor(year),
+      openingStock: settings.openingStockFor(year),
+      closingPosition: settings.closingPositionFor(year),
     );
   }
 

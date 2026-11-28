@@ -1,9 +1,12 @@
 import 'package:flutter/foundation.dart';
 import '../models/invoice_model.dart';
 import '../models/app_settings_model.dart';
+import '../models/closing_position.dart';
+import '../models/closing_stock.dart';
 import '../models/financial_year.dart';
 import '../services/invoice_storage_service.dart';
 import '../services/settings_service.dart';
+import '../services/year_close_service.dart';
 import '../services/auth_service.dart';
 import '../services/import/import_event_bus.dart';
 import 'invoice_form_viewmodel.dart';
@@ -267,13 +270,33 @@ class InvoiceListViewModel extends ChangeNotifier {
       await _applySchedule(schedule.withoutClose(last));
       return;
     }
-    await _applySchedule(schedule.withClose(date));
+    // Freeze the stock valuation against the year being shut — see
+    // PurchaseViewModel.setYearEndDate.
+    await _applySchedule(schedule.withClose(date), snapshotStockAt: date);
   }
 
-  Future<void> _applySchedule(FinancialYearSchedule schedule) async {
+  Future<void> _applySchedule(
+    FinancialYearSchedule schedule, {
+    DateTime? snapshotStockAt,
+  }) async {
+    final snapshots =
+        Map<String, ClosingStock>.of(_settings.closingStockByYearEnd);
+    final positions =
+        Map<String, ClosingPosition>.of(_settings.closingPositionByYearEnd);
+    if (snapshotStockAt != null) {
+      final key = ClosingStock.keyFor(snapshotStockAt);
+      snapshots[key] = _settings.liveStockValuation;
+      // Receivables and payables cannot be reconstructed for a past date,
+      // so the position is frozen here too. A failed read leaves it
+      // unrecorded rather than blocking the close.
+      final position = await YearCloseService.capturePosition();
+      if (position != null) positions[key] = position;
+    }
     _settings = _settings.copyWith(
       yearEndDates: List.of(schedule.closes),
       clearYearEndDate: true,
+      closingStockByYearEnd: snapshots,
+      closingPositionByYearEnd: positions,
     );
     await SettingsService.saveSettings(_settings);
     notifyListeners();

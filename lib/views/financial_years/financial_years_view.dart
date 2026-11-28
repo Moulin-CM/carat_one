@@ -385,7 +385,7 @@ class _YearCard extends StatelessWidget {
                   ),
                   Expanded(
                     child: _Money(
-                      label: profit >= 0 ? 'Net Profit'.tr : 'Net Loss'.tr,
+                      label: profit >= 0 ? 'Net Profit'.tr : 'Office Expenses'.tr,
                       value: currencyFmt.format(profit.abs()),
                       tone: profitTone,
                     ),

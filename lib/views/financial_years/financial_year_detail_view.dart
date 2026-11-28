@@ -264,6 +264,19 @@ class _DetailContent extends StatelessWidget {
           _line('Sold'.tr,
               '${caratFmt.format(s.soldCarat)} ct  ·  ${currencyFmt.format(s.sellAmount)}'),
           _line('Closing stock'.tr, '${caratFmt.format(s.closingCarat)} ct'),
+          if (s.openingStock != null)
+            _line('Opening stock value'.tr,
+                currencyFmt.format(s.openingStock!.value)),
+          _line(
+            s.year.isOpen
+                ? 'Stock valuation (today)'.tr
+                : 'Closing stock value'.tr,
+            // Null means the year was closed before stock was snapshotted,
+            // which is not the same as being worth nothing.
+            s.closingStock == null
+                ? 'Not recorded'.tr
+                : currencyFmt.format(s.closingStock!.value),
+          ),
           const SizedBox(height: 8),
           Divider(height: 1, color: Colors.black.withValues(alpha: 0.06)),
           const SizedBox(height: 8),
@@ -274,11 +287,28 @@ class _DetailContent extends StatelessWidget {
               currencyFmt.format(s.withdrawalsOutstanding)),
           const SizedBox(height: 8),
           _line(
-            profit >= 0 ? 'Net Profit'.tr : 'Net Loss'.tr,
+            profit >= 0 ? 'Net Profit'.tr : 'Office Expenses'.tr,
             currencyFmt.format(profit.abs()),
             tone: profit >= 0 ? Colors.green.shade700 : Colors.red,
             bold: true,
           ),
+          if (s.closingPosition != null) ...[
+            const SizedBox(height: 8),
+            Divider(height: 1, color: Colors.black.withValues(alpha: 0.06)),
+            const SizedBox(height: 8),
+            // The position this year ended on. Net Position is a running
+            // balance that keeps counting on the Dashboard — this records
+            // where it stood on the closing day.
+            _line('Pending from buyers'.tr,
+                currencyFmt.format(s.closingPosition!.receivable)),
+            _line('Pending to sellers'.tr,
+                currencyFmt.format(s.closingPosition!.payable)),
+            _line('Roj mel available'.tr,
+                currencyFmt.format(s.closingPosition!.cash)),
+            _line('Net Position at close'.tr,
+                currencyFmt.format(s.closingPosition!.netPosition),
+                bold: true),
+          ],
         ],
       ),
     );

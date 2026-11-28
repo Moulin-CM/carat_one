@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/invoice_model.dart';
 import '../models/purchase_model.dart';
@@ -5,6 +6,7 @@ import '../models/withdrawal_model.dart';
 import '../models/expense_model.dart';
 import '../models/app_settings_model.dart';
 import '../models/carry_forward.dart';
+import '../models/closing_position.dart';
 import '../models/financial_year.dart';
 import '../models/user_profile_model.dart';
 import '../services/invoice_storage_service.dart';
@@ -14,6 +16,7 @@ import '../services/expense_storage_service.dart';
 import '../services/settings_service.dart';
 import '../services/auth_service.dart';
 import '../services/user_service.dart';
+import '../services/year_close_service.dart';
 
 class DashboardViewModel extends ChangeNotifier {
   // Built on first use rather than at construction. Both reach for
@@ -106,7 +109,12 @@ class DashboardViewModel extends ChangeNotifier {
       // than mixing a typed carat figure with a computed cost.
       return 0;
     }
-    return carriedForward.amount;
+    // The valuation the previous year closed at, falling back to cost only
+    // for years shut before snapshots existed. Opening at cost would book
+    // the same unrealised gain a second time — see
+    // AppSettingsModel.openingStockValueFor.
+    return _settings.openingStockValueFor(currentYear) ??
+        carriedForward.amount;
   }
 
   /// Carats still on hand. Mirrors the Purchase tab's Remaining tile:
@@ -316,6 +324,39 @@ class DashboardViewModel extends ChangeNotifier {
   double get netPositionAmount =>
       pendingSellAmount - pendingPurchaseAmount + ledgerAvailableAmount;
 
+  /// The position carried into this year — what last year closed on.
+  ///
+  /// Null until a year has been closed with this build, because a past
+  /// year's receivables cannot be reconstructed (see [ClosingPosition]).
+  ClosingPosition? get openingPosition =>
+      _settings.openingPositionFor(currentYear);
+
+  /// What this year alone has added to the position — the figure the
+  /// Net Position tile reports once a year has been closed.
+  ///
+  /// A year opens at zero and moves only as the business trades. Settling
+  /// an old debt does not move it, which is the behaviour that makes this
+  /// trustworthy: collecting ₹2L owed from last year turns a receivable
+  /// into cash, so receivables fall by ₹2L and cash rises by ₹2L and the
+  /// figure stays put. Only new trading changes it.
+  ///
+  /// Null when no year has been closed with a snapshot. Treating a
+  /// missing opening as zero would report the entire carried-in balance
+  /// as this year's gain — on your books that would have read ₹5,94,950
+  /// of profit before a single sale.
+  double? get netPositionThisYear {
+    final opening = openingPosition;
+    if (opening == null) return null;
+    return netPositionAmount - opening.netPosition;
+  }
+
+  /// Whether a baseline exists to measure this year against.
+  bool get hasPositionBaseline => openingPosition != null;
+
+  /// The position carried in from the previous year, or zero when there
+  /// is none to carry.
+  double get openingNetPosition => openingPosition?.netPosition ?? 0;
+
   double get thisMonthRevenue {
     final now = DateTime.now();
     final firstDayOfMonth = DateTime(now.year, now.month, 1);
@@ -382,6 +423,26 @@ class DashboardViewModel extends ChangeNotifier {
       if (!_hasLoadedOnce && uid != null) {
         _userProfile = results[5] as UserProfileModel?;
       }
+
+      // A year closed by an older build carries no stock or position
+      // snapshot. Fill it in here when it can be proved exact — nothing
+      // traded or paid since the close — so the user does not have to
+      // re-open and re-close the year by hand. Saved once; the guard
+      // inside returns null when there is nothing to do, so this does not
+      // write on every load.
+      final backfilled = YearCloseService.backfillIfSafe(
+        settings: _settings,
+        invoices: _invoices,
+        purchases: _purchases,
+        expenses: _expenses,
+      );
+      if (backfilled != null) {
+        _settings = backfilled;
+        // Fire and forget: the figures are already correct in memory and
+        // a failed write simply means it is retried on the next load.
+        unawaited(SettingsService.saveSettings(backfilled));
+      }
+
       _isLoading = false;
       _hasLoadedOnce = true;
       notifyListeners();

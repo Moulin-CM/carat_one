@@ -5,6 +5,8 @@ import '../models/withdrawal_model.dart';
 import '../models/invoice_model.dart';
 import '../models/app_settings_model.dart';
 import '../models/carry_forward.dart';
+import '../models/closing_position.dart';
+import '../models/closing_stock.dart';
 import '../models/financial_year.dart';
 import '../models/stock_valuation_item.dart';
 import '../models/ledger_entry.dart';
@@ -14,6 +16,7 @@ import '../services/expense_storage_service.dart';
 import '../services/withdrawal_storage_service.dart';
 import '../services/invoice_storage_service.dart';
 import '../services/settings_service.dart';
+import '../services/year_close_service.dart';
 import '../services/import/import_event_bus.dart';
 
 class PurchaseViewModel extends ChangeNotifier {
@@ -115,12 +118,30 @@ class PurchaseViewModel extends ChangeNotifier {
   double get manualOpeningExpenseAmount =>
       isViewingCurrentYear ? _settings.manualOpeningExpenseAmount : 0.0;
 
+  /// The live valuation list — what is physically in the safe today.
+  /// Only editable on the open year; a closed year reads its snapshot.
   List<StockValuationItem> get stockValuationItems =>
       List.unmodifiable(_settings.stockValuationItems);
-  double get stockValuationTotal => _settings.stockValuationItems
-      .fold(0.0, (sum, item) => sum + item.totalValue);
-  double get stockValuationCarats => _settings.stockValuationItems
-      .fold(0.0, (sum, item) => sum + item.carats);
+
+  /// Stock snapshot frozen when the viewed year was closed, or null when
+  /// that year predates snapshots.
+  ClosingStock? get closingStockSnapshot =>
+      _settings.closingStockFor(selectedYear);
+
+  /// Whether the viewed year's stock figure is editable. Only the open
+  /// year is — a closed year's valuation is a historical record.
+  bool get canEditStockValuation => isViewingCurrentYear;
+
+  /// Value of unsold stock for the year being viewed: today's valuation
+  /// on the open year, the frozen snapshot on a closed one.
+  ///
+  /// Showing today's figure against a closed year would restate history
+  /// every time the valuation is updated.
+  double get stockValuationTotal =>
+      closingStockSnapshot?.value ?? 0.0;
+
+  double get stockValuationCarats =>
+      closingStockSnapshot?.carats ?? 0.0;
 
   /// The financial year in progress.
   FinancialYear get currentYear => _settings.currentFinancialYear();
@@ -200,13 +221,22 @@ class PurchaseViewModel extends ChangeNotifier {
         (_usesManualOpening ? manualOpeningCarat : carriedForward.carat);
   }
 
+  /// Opening stock value for the year being viewed.
+  ///
+  /// Prefers the valuation the previous year closed at. Falling back to
+  /// what the stock cost would book the same unrealised gain twice — once
+  /// when the year closed above cost, again when the stock finally sells.
+  /// Cost is only used for years closed before snapshots existed.
+  double get openingStockValue =>
+      _settings.openingStockValueFor(selectedYear) ?? carriedForward.amount;
+
   double get openingTotalAmount {
     final bought =
         _purchasesInCurrentYear.fold(0.0, (sum, p) => sum + p.netAmount);
     if (_usesManualOpening || manualOpeningAmount != 0) {
       return bought + manualOpeningAmount;
     }
-    return bought + carriedForward.amount;
+    return bought + openingStockValue;
   }
 
   /// Carats still on hand this FY = opening − sold, where sold mirrors the
@@ -490,7 +520,14 @@ class PurchaseViewModel extends ChangeNotifier {
       await _applySchedule(schedule.withoutClose(last));
       return;
     }
-    await _applySchedule(schedule.withClose(date));
+    // Freeze what the stock is worth right now against the year being
+    // shut. The live valuation list keeps describing today's safe and
+    // will be re-typed as stock moves, so without this the closing value
+    // is lost the first time it is updated in the new year.
+    await _applySchedule(
+      schedule.withClose(date),
+      snapshotStockAt: date,
+    );
   }
 
   /// Removes the close on [date], re-joining the year it sealed with the
@@ -503,10 +540,28 @@ class PurchaseViewModel extends ChangeNotifier {
   /// The legacy single `yearEndDate` is folded into the list and cleared,
   /// so a close recorded under the old scheme is never counted twice once
   /// it also appears in [AppSettingsModel.yearEndDates].
-  Future<void> _applySchedule(FinancialYearSchedule schedule) async {
+  Future<void> _applySchedule(
+    FinancialYearSchedule schedule, {
+    DateTime? snapshotStockAt,
+  }) async {
+    final snapshots =
+        Map<String, ClosingStock>.of(_settings.closingStockByYearEnd);
+    final positions =
+        Map<String, ClosingPosition>.of(_settings.closingPositionByYearEnd);
+    if (snapshotStockAt != null) {
+      final key = ClosingStock.keyFor(snapshotStockAt);
+      snapshots[key] = _settings.liveStockValuation;
+      // Receivables and payables cannot be reconstructed for a past date,
+      // so the position is frozen here too. A failed read leaves it
+      // unrecorded rather than blocking the close.
+      final position = await YearCloseService.capturePosition();
+      if (position != null) positions[key] = position;
+    }
     _settings = _settings.copyWith(
       yearEndDates: List.of(schedule.closes),
       clearYearEndDate: true,
+      closingStockByYearEnd: snapshots,
+      closingPositionByYearEnd: positions,
     );
     await SettingsService.saveSettings(_settings);
     notifyListeners();

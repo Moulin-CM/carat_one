@@ -637,7 +637,11 @@ class _PaymentStatus extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final netPosition = viewModel.netPositionAmount;
+    // Mirrors the classic dashboard: once a year has been closed this
+    // reports the year on its own, starting from zero, and falls back to
+    // the running total when there is no baseline to measure against.
+    final netPosition =
+        viewModel.netPositionThisYear ?? viewModel.netPositionAmount;
     final isPositive = netPosition >= 0;
     final netColor =
         isPositive ? const Color(0xFF34D399) : const Color(0xFFF87171);

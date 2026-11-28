@@ -1,3 +1,5 @@
+import 'closing_position.dart';
+import 'closing_stock.dart';
 import 'financial_year.dart';
 import 'stock_valuation_item.dart';
 
@@ -35,6 +37,20 @@ class AppSettingsModel {
   /// irrelevant — [yearEndSchedule] sorts and de-duplicates.
   List<DateTime> yearEndDates = [];
 
+  /// Stock valuation frozen at each close, keyed by [ClosingStock.keyFor].
+  ///
+  /// [stockValuationItems] below is a single live list describing what is
+  /// in the safe today, so re-valuing overwrites it. Snapshotting at each
+  /// close is what stops last year's closing stock disappearing the first
+  /// time the user updates the valuation in the new year.
+  Map<String, ClosingStock> closingStockByYearEnd = {};
+
+  /// Net Position frozen at each close, keyed the same way.
+  ///
+  /// Kept because a past year's receivables and payables cannot be
+  /// reconstructed reliably — see [ClosingPosition].
+  Map<String, ClosingPosition> closingPositionByYearEnd = {};
+
   // Manual carry-forward values that the user can enter by tapping the
   // Opening Carat / Opening Amount cards on the Purchase and Invoice tabs.
   double manualOpeningCarat = 0.0;
@@ -64,6 +80,10 @@ class AppSettingsModel {
         autoSaveDraft = json['autoSaveDraft'] ?? true,
         yearEndDate = _parseDate(json['yearEndDate']),
         yearEndDates = _parseDateList(json['yearEndDates']),
+        closingStockByYearEnd =
+            _parseClosingStock(json['closingStockByYearEnd']),
+        closingPositionByYearEnd =
+            _parseClosingPosition(json['closingPositionByYearEnd']),
         manualOpeningCarat = (json['manualOpeningCarat'] ?? 0.0).toDouble(),
         manualOpeningAmount = (json['manualOpeningAmount'] ?? 0.0).toDouble(),
         manualOpeningSellCarat =
@@ -81,6 +101,39 @@ class AppSettingsModel {
         .whereType<Map>()
         .map((e) => StockValuationItem.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+  }
+
+  /// Reads the stock snapshots. A malformed entry is skipped rather than
+  /// failing the whole settings load — one bad figure must not lock the
+  /// user out of their books.
+  static Map<String, ClosingStock> _parseClosingStock(dynamic raw) {
+    if (raw is! Map) return {};
+    final out = <String, ClosingStock>{};
+    raw.forEach((key, value) {
+      if (value is Map) {
+        try {
+          out[key.toString()] =
+              ClosingStock.fromJson(Map<String, dynamic>.from(value));
+        } catch (_) {}
+      }
+    });
+    return out;
+  }
+
+  /// Reads the position snapshots. Malformed entries are skipped, as
+  /// with the stock snapshots.
+  static Map<String, ClosingPosition> _parseClosingPosition(dynamic raw) {
+    if (raw is! Map) return {};
+    final out = <String, ClosingPosition>{};
+    raw.forEach((key, value) {
+      if (value is Map) {
+        try {
+          out[key.toString()] =
+              ClosingPosition.fromJson(Map<String, dynamic>.from(value));
+        } catch (_) {}
+      }
+    });
+    return out;
   }
 
   /// Reads the stored list of year-end closes. Unparseable entries are
@@ -119,6 +172,10 @@ class AppSettingsModel {
         'yearEndDate': yearEndDate?.toIso8601String(),
         'yearEndDates':
             yearEndDates.map((d) => d.toIso8601String()).toList(),
+        'closingStockByYearEnd': closingStockByYearEnd
+            .map((key, snap) => MapEntry(key, snap.toJson())),
+        'closingPositionByYearEnd': closingPositionByYearEnd
+            .map((key, snap) => MapEntry(key, snap.toJson())),
         'manualOpeningCarat': manualOpeningCarat,
         'manualOpeningAmount': manualOpeningAmount,
         'manualOpeningSellCarat': manualOpeningSellCarat,
@@ -141,6 +198,8 @@ class AppSettingsModel {
     DateTime? yearEndDate,
     bool clearYearEndDate = false,
     List<DateTime>? yearEndDates,
+    Map<String, ClosingStock>? closingStockByYearEnd,
+    Map<String, ClosingPosition>? closingPositionByYearEnd,
     double? manualOpeningCarat,
     double? manualOpeningAmount,
     double? manualOpeningSellCarat,
@@ -161,6 +220,10 @@ class AppSettingsModel {
       ..yearEndDate =
           clearYearEndDate ? null : (yearEndDate ?? this.yearEndDate)
       ..yearEndDates = yearEndDates ?? List.of(this.yearEndDates)
+      ..closingStockByYearEnd =
+          closingStockByYearEnd ?? Map.of(this.closingStockByYearEnd)
+      ..closingPositionByYearEnd = closingPositionByYearEnd ??
+          Map.of(this.closingPositionByYearEnd)
       ..manualOpeningCarat = manualOpeningCarat ?? this.manualOpeningCarat
       ..manualOpeningAmount = manualOpeningAmount ?? this.manualOpeningAmount
       ..manualOpeningSellCarat =
@@ -195,6 +258,70 @@ class AppSettingsModel {
   /// The financial year that [date] belongs to.
   FinancialYear financialYearFor(DateTime date) =>
       yearEndSchedule.forDate(date);
+
+  /// Stock valuation as it stood today, from the live item list.
+  ClosingStock get liveStockValuation => ClosingStock(
+        carats: stockValuationItems.fold(0.0, (sum, i) => sum + i.carats),
+        value: stockValuationItems.fold(0.0, (sum, i) => sum + i.totalValue),
+      );
+
+  /// Stock frozen at the close on [close], or null if that year was shut
+  /// before snapshots existed.
+  ///
+  /// Returning null rather than zero matters: a year closed by an older
+  /// build genuinely has no recorded stock value, and showing ₹0 would
+  /// claim the stock was worthless rather than unknown.
+  ClosingStock? closingStockAt(DateTime close) =>
+      closingStockByYearEnd[ClosingStock.keyFor(close)];
+
+  /// Stock [year] ended on. The open year has not closed yet, so its
+  /// closing stock is whatever the valuation says right now.
+  ClosingStock? closingStockFor(FinancialYear year) {
+    final end = year.end;
+    if (end == null) return liveStockValuation;
+    return closingStockAt(end);
+  }
+
+  /// Stock [year] opened with — the previous year's closing snapshot.
+  /// Null for the first year, which had nothing before it.
+  ClosingStock? openingStockFor(FinancialYear year) {
+    final start = year.start;
+    if (start == null) return null;
+    return closingStockAt(start.subtract(const Duration(days: 1)));
+  }
+
+  /// What [year]'s opening stock should be valued at, or null when there
+  /// is no snapshot to carry and the caller should fall back to cost.
+  ///
+  /// Profit here is `(sold + closing stock valuation) − opening amount`,
+  /// so a year that closes with stock valued above cost books that gain
+  /// straight away. Opening the next year at cost would book the very
+  /// same gain a second time when the stock finally sells. Carrying the
+  /// closing valuation forward instead makes the next year's profit on
+  /// that stock zero, which is right — the gain was already taken.
+  double? openingStockValueFor(FinancialYear year) =>
+      openingStockFor(year)?.value;
+
+  /// The position [year] closed on, or null for the open year (which has
+  /// no closing position yet) and for years shut before snapshots existed.
+  ClosingPosition? closingPositionFor(FinancialYear year) {
+    final end = year.end;
+    if (end == null) return null;
+    return closingPositionByYearEnd[ClosingStock.keyFor(end)];
+  }
+
+  /// The position [year] opened with — what the previous year closed on.
+  ///
+  /// Net Position keeps running rather than resetting, so this is what
+  /// separates "what I carried in" from "what this year has done". Null
+  /// for the first year and for years opened before snapshots existed,
+  /// where the movement cannot be worked out and should not be guessed.
+  ClosingPosition? openingPositionFor(FinancialYear year) {
+    final start = year.start;
+    if (start == null) return null;
+    return closingPositionByYearEnd[
+        ClosingStock.keyFor(start.subtract(const Duration(days: 1)))];
+  }
 
   /// Beginning of the current financial year, or null when the books have
   /// never been closed and the open year reaches back to the first record.
