@@ -2,15 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import '../../models/withdrawal_model.dart';
 import '../../models/expense_model.dart';
+import '../../models/app_settings_model.dart';
+import '../../models/financial_year.dart';
 import '../../services/withdrawal_storage_service.dart';
 import '../../services/expense_storage_service.dart';
+import '../../services/settings_service.dart';
 import '../../widgets/app_bar_factory.dart';
 
 import '../../widgets/list_skeleton.dart';
+import '../../widgets/year_selector.dart';
 import '../../constants/app_translations.dart';
 
 
-import 'package:invoice_generator/constants/app_translations.dart';
 
 class WithdrawalsView extends StatefulWidget {
   const WithdrawalsView({super.key});
@@ -23,11 +26,49 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
   static const _accent = Color(0xFF4F8AF4);
   static const _deep = Color(0xFF1E3C72);
 
-  List<WithdrawalModel> _items = [];
+  /// Every withdrawal and tagged expense on record.
+  ///
+  /// The screen reports one financial year at a time, so the full set is
+  /// held here and narrowed on read. That way switching years is instant
+  /// and never needs another round trip to Firebase.
+  List<WithdrawalModel> _allItems = [];
+
   /// Roj mel debits tagged as business expenses. Mirrored here read-only —
   /// they are created, edited and deleted on the Roj mel screen.
-  List<ExpenseModel> _businessExpenses = [];
+  List<ExpenseModel> _allExpenses = [];
+
+  AppSettingsModel _settings = AppSettingsModel();
+  FinancialYear? _picked;
   bool _loading = true;
+
+  /// The year being shown. Defaults to the open one so this screen agrees
+  /// with the Dashboard tile that leads to it.
+  FinancialYear get _year {
+    final chosen = _picked;
+    // A year stops existing if a close is undone; fall back rather than
+    // stranding the screen on a window nothing belongs to.
+    if (chosen == null || !_availableYears.contains(chosen)) {
+      return _settings.currentFinancialYear();
+    }
+    return chosen;
+  }
+
+  List<FinancialYear> get _availableYears => _settings.yearEndSchedule.all();
+
+  List<ExpenseModel> get _businessExpenses {
+    final year = _year;
+    return _allExpenses
+        .where((e) => year.contains(e.expenseDate))
+        .toList()
+      ..sort((a, b) => b.expenseDate.compareTo(a.expenseDate));
+  }
+
+  /// Matched on the date the money went out, exactly as
+  /// DashboardViewModel.outstandingWithdrawals does.
+  List<WithdrawalModel> get _items {
+    final year = _year;
+    return _allItems.where((w) => year.contains(w.takenDate)).toList();
+  }
 
   final _dateFmt = DateFormat('dd MMM yyyy'.tr);
   final _currencyFmt = NumberFormat.currency(symbol: '₹', decimalDigits: 0);
@@ -43,15 +84,21 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
     final results = await Future.wait([
       WithdrawalStorageService.getAllWithdrawals(),
       ExpenseStorageService.getAllExpenses(),
+      SettingsService.getSettings(),
     ]);
     if (!mounted) return;
-    final expenses = (results[1] as List<ExpenseModel>)
-        .where((e) => !e.isCredit && e.isBusinessExpense)
-        .toList()
-      ..sort((a, b) => b.expenseDate.compareTo(a.expenseDate));
+
+    // This screen read the storage services directly and so had no
+    // financial-year scoping at all: the Dashboard tile showed this
+    // year's expenses while opening it listed every expense ever
+    // recorded. Both now report the same year, and the selector below
+    // reaches the earlier ones.
     setState(() {
-      _items = results[0] as List<WithdrawalModel>;
-      _businessExpenses = expenses;
+      _allItems = results[0] as List<WithdrawalModel>;
+      _allExpenses = (results[1] as List<ExpenseModel>)
+          .where((e) => !e.isCredit && e.isBusinessExpense)
+          .toList();
+      _settings = results[2] as AppSettingsModel;
       _loading = false;
     });
   }
@@ -82,6 +129,16 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
             child: Column(
               children: [
                 _totalCard(),
+                // Hides itself until there is more than one year to pick.
+                if (!_loading && _availableYears.length > 1)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: YearSelector(
+                      selected: _year,
+                      available: _availableYears,
+                      onSelected: (year) => setState(() => _picked = year),
+                    ),
+                  ),
                 Expanded(
                   child: _loading
                       ? const ListSkeleton()
@@ -108,6 +165,7 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
                                     _sectionTitle('Returned'.tr),
                                     ..._returned.map(_row),
                                   ],
+                                  _earlierYearsNote(),
                                 ],
                               ),
                             )),
@@ -116,6 +174,25 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Says where the earlier years went, so a suddenly shorter list does
+  /// not read as lost data.
+  Widget _earlierYearsNote() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 20, 4, 0),
+      child: Text(
+        _availableYears.length > 1
+            ? 'Showing ${_year.label}. Use the year button above to see another year.'
+            : 'Showing this financial year. Close a year to start keeping them separately.'
+                .tr,
+        style: TextStyle(
+          fontSize: 11.5,
+          height: 1.45,
+          color: Colors.black.withValues(alpha: 0.45),
+        ),
       ),
     );
   }
@@ -134,7 +211,7 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
         children: [
           _cardRow(
             icon: Icons.trending_down_rounded,
-            label: 'Total Expenses'.tr,
+            label: '${'Total Expenses'.tr} · ${_year.label}',
             helper: hasWithdrawals
                 ? 'Tagged Debits + outstanding withdrawals'.tr
                 : 'Tagged Debits from Roj mel'.tr,
@@ -428,7 +505,8 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
             size: 64, color: Colors.grey[300]),
         const SizedBox(height: 16),
         Center(
-          child: Text('No expenses yet'.tr,
+          child: Text(
+              '${'No expenses in'.tr} ${_year.label}',
               style: const TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.w700,
@@ -445,6 +523,19 @@ class _WithdrawalsViewState extends State<WithdrawalsView> {
                 style: TextStyle(color: Colors.grey[500])),
           ),
         ),
+        // Without this, a year that has not started spending yet looks
+        // like every past expense was deleted.
+        Padding(
+            padding: const EdgeInsets.fromLTRB(32, 20, 32, 0),
+            child: Text(
+              _availableYears.length > 1
+                  ? 'Use the year button above to see an earlier year.'.tr
+                  : 'Earlier years keep their own expenses in Settings → Financial Years.'
+                      .tr,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: Colors.grey[500]),
+            ),
+          ),
       ],
     );
   }
