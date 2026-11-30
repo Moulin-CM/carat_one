@@ -178,7 +178,7 @@ class _InvoiceAppState extends State<InvoiceApp> with WidgetsBindingObserver {
                 borderSide: const BorderSide(color: Color(0xFFE5E7EB)),
               ),
             ),
-            cardTheme: CardTheme(
+            cardTheme: CardThemeData(
               elevation: 0,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             ),

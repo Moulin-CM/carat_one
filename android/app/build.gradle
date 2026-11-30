@@ -31,9 +31,10 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace "com.mobile.caratone"
-    compileSdk 35
+    compileSdk 36
     // NDK r27+ produces 16 KB page-aligned native libraries (required for Android 15+).
-    ndkVersion "27.0.12077973"
+    // Pinned to the highest version required by plugin dependencies (NDK versions are backward compatible).
+    ndkVersion "28.2.13676358"
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -45,14 +46,18 @@ android {
         jvmTarget = '17'
     }
 
+    buildFeatures {
+        resValues true
+    }
+
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
     }
 
     defaultConfig {
         applicationId "com.mobile.caratone"
-        minSdkVersion 23
-        targetSdkVersion 35
+        minSdkVersion 26
+        targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
     }

@@ -1,12 +1,12 @@
 buildscript {
-    ext.kotlin_version = '2.1.20'
+    ext.kotlin_version = '2.4.20'
     repositories {
         google()
         mavenCentral()
     }
 
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.6.1'
+        classpath 'com.android.tools.build:gradle:9.3.1'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
         classpath 'com.google.gms:google-services:4.4.2'
     }
@@ -27,10 +27,16 @@ subprojects {
     def configureAndroidProject = { p ->
         if (p.hasProperty('android')) {
             p.android {
-                compileSdk 35
+                compileSdk 36
                 defaultConfig {
-                    minSdkVersion 23
-                    targetSdkVersion 35
+                    minSdkVersion 26
+                    targetSdkVersion 36
+                }
+                // lintVital crashes under JDK 17 on some plugin sources with AGP 9's
+                // bundled lint (it calls a JDK 21-only List API). Skip it; `flutter analyze`
+                // already covers our own code, and this only gates third-party plugin modules.
+                lint {
+                    checkReleaseBuilds false
                 }
             }
         }
