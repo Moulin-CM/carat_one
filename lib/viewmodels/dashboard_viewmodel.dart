@@ -331,8 +331,8 @@ class DashboardViewModel extends ChangeNotifier {
   ClosingPosition? get openingPosition =>
       _settings.openingPositionFor(currentYear);
 
-  /// What this year alone has added to the position — the figure the
-  /// Net Position tile reports once a year has been closed.
+  /// What this year alone has added to the position. The Net Position tile
+  /// shows [netPositionAmount], not this.
   ///
   /// A year opens at zero and moves only as the business trades. Settling
   /// an old debt does not move it, which is the behaviour that makes this

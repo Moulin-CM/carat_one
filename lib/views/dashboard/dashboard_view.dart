@@ -706,12 +706,9 @@ class _DashboardViewContentState extends State<_DashboardViewContent> {
         NumberFormat.currency(symbol: '₹', decimalDigits: 0);
     final pendingSell = viewModel.pendingSellAmount;
     final pendingPurchase = viewModel.pendingPurchaseAmount;
-    // Once a year has been closed, the tile reports the year on its own,
-    // starting from zero. Without a baseline there is nothing to measure
-    // against, so it falls back to the running total rather than
-    // pretending the year started at zero.
-    final netPosition =
-        viewModel.netPositionThisYear ?? viewModel.netPositionAmount;
+    // The plain sum of the figures on screen: the two pending tiles above
+    // and Available on the Roj mel screen.
+    final netPosition = viewModel.netPositionAmount;
     final netPositionColor =
         netPosition >= 0 ? const Color(0xFF1B8A4F) : Colors.red;
     final netProfitWithStock = viewModel.netProfitWithStock;
@@ -826,12 +823,8 @@ class _DashboardViewContentState extends State<_DashboardViewContent> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        // The caption has to match whichever figure is
-                        // being shown, or it describes the wrong number.
-                        viewModel.hasPositionBaseline
-                            ? 'This financial year, from a zero start'.tr
-                            : 'Pending from Buyers − Pending to Sellers + Available'
-                                .tr,
+                        'Pending from Buyers − Pending to Sellers + Available'
+                            .tr,
                         style: TextStyle(
                             color: Colors.grey[600],
                             fontSize: 10,
